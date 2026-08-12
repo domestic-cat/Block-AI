@@ -1,0 +1,8 @@
+name = "block-ai-api"
+main = "src/index.js"
+compatibility_date = "2026-08-12"
+
+[[d1_databases]]
+binding = "block_ai_db"
+database_name = "block-ai-db"
+database_id = "21ad57f0-3656-43b4-8bb0-254178f5f573"

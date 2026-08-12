@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+body {
+  width: 180px;
+  background-color: #000000;
+  padding: 8px;
+}
+
+#container {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toggle-container {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.toggle-container input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.slider {
+  position: absolute;
+  inset: 0;
+  background: #ccc;
+  border-radius: 20px;
+  transition: 0.3s;
+  cursor: pointer;
+}
+
+.slider::before {
+  content: "";
+  position: absolute;
+  height: 18px;
+  width: 18px;
+  left: 1px;
+  top: 1px;
+  background-color: white;
+  border-radius: 50%;
+  transition: 0.3s;
+}
+
+.toggle-container input:checked + .slider {
+  background-color: #a02828;
+}
+
+.toggle-container input:checked + .slider::before {
+  transform: translateX(20px);
+}
+
+p {
+  color: white;
+  font-family: Tahoma, sans-serif;
+  font-size: 12px;
+  margin: 0;
+}
+
+#Blocks {
+  text-align: center;
+  margin-bottom: 2px;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.option {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.option p {
+  position: relative;
+  transition: opacity 0.2s ease;
+}
+
+.option p::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 2px;
+  background: #a02828;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.2s ease;
+}
+
+.option:has(input:checked) p {
+  opacity: 0.6;
+  text-decoration: none; /* remove the old approach */
+}
+
+.option:has(input:checked) p::after {
+  transform: scaleX(1);
+}
+.divider {
+  border-top: 1px solid #333;
+  margin: 1px 0;
+  display: none;
+}
+
+.action-row {
+  display: none;
+  gap: 6px;
+}
+
+.report-btn,
+.block-btn {
+  flex: 1;
+  min-width: 0;
+  color: white;
+  border: none;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-family: Tahoma, sans-serif;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.report-btn {
+  background-color: #a02828;
+}
+
+.report-btn:hover {
+  background-color: #b83232;
+}
+
+.block-btn {
+  background-color: #7a3535;
+}
+
+.block-btn:hover {
+  background-color: #934141;
+}
+
+.report-btn:disabled,
+.block-btn:disabled {
+  background-color: #333;
+  color: #777;
+  cursor: not-allowed;
+}
+
+.section-label {
+  display: none;
+  color: #999;
+  font-size: 10px;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+</style>
+</head>
+
+<body>
+
+<div id="container">
+  <p id="Blocks">Hide these:</p>
+
+  <div class="option">
+    <p>AI Overviews</p>
+    <label class="toggle-container">
+      <input id="googleToggle" type="checkbox" role="switch" checked>
+      <span class="slider"></span>
+    </label>
+  </div>
+
+  <div class="option">
+    <p>Generative AI on YT</p>
+    <label class="toggle-container">
+      <input id="youtubeToggle" type="checkbox" role="switch" checked>
+      <span class="slider"></span>
+    </label>
+  </div>
+
+  <div id="reportDivider" class="divider"></div>
+  <p id="videoSectionLabel" class="section-label">This video</p>
+  <div id="actionRow" class="action-row">
+    <button id="reportBtn" class="report-btn">Flag & Block</button>
+    <button id="blockBtn" class="block-btn">Block</button>
+  </div>
+
+  <div id="creatorDivider" class="divider"></div>
+  <p id="creatorSectionLabel" class="section-label"></p>
+  <div id="creatorActionRow" class="action-row">
+    <button id="reportCreatorBtn" class="report-btn">Flag & Block</button>
+    <button id="blockCreatorBtn" class="block-btn">Block</button>
+  </div>
+</div>
+
+<script src="settings.js"></script>
+
+</body>
+</html>

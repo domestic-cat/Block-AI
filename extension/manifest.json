@@ -1,0 +1,82 @@
+{
+  "manifest_version": 3,
+  "name": "Block AI on YouTube",
+  "version": "1.0",
+  "description": "Blocks AI-generated videos and creators on YouTube and hides the AI Overview.",
+  "action": {
+    "default_popup": "settings.html",
+    "default_icon": "icon.png"
+  },
+  "icons":{
+    "16": "icon.png",
+    "32": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "background": { "service_worker": "background.js" },
+  "host_permissions": [
+    "*://*.google.com/search*",
+    "*://*.google.co.uk/search*",
+    "*://*.google.ca/search*",
+    "*://*.google.com.au/search*",
+    "*://*.google.co.in/search*",
+    "*://*.google.co.jp/search*",
+    "*://*.google.de/search*",
+    "*://*.google.fr/search*",
+    "*://*.google.it/search*",
+    "*://*.google.es/search*",
+    "*://*.google.co.kr/search*",
+    "*://*.google.com.br/search*",
+    "*://*.google.com.mx/search*",
+    "*://*.google.nl/search*",
+    "*://*.google.co.za/search*",
+    "*://*.google.com.sg/search*",
+    "*://*.google.co.id/search*",
+    "*://*.google.com.tr/search*",
+    "*://*.google.pl/search*",
+    "*://*.google.co.th/search*",
+    "*://*.youtube.com/*",
+    "*://block-ai-api.blockai.workers.dev/*"
+  ],
+  "permissions": [
+    "storage","contextMenus","alarms"
+  ],
+  "content_scripts": [
+  {
+    "matches": [
+      "*://*.google.com/search*",
+      "*://*.google.co.uk/search*",
+      "*://*.google.ca/search*",
+      "*://*.google.com.au/search*",
+      "*://*.google.co.in/search*",
+      "*://*.google.co.jp/search*",
+      "*://*.google.de/search*",
+      "*://*.google.fr/search*",
+      "*://*.google.it/search*",
+      "*://*.google.es/search*",
+      "*://*.google.co.kr/search*",
+      "*://*.google.com.br/search*",
+      "*://*.google.com.mx/search*",
+      "*://*.google.nl/search*",
+      "*://*.google.co.za/search*",
+      "*://*.google.com.sg/search*",
+      "*://*.google.co.id/search*",
+      "*://*.google.com.tr/search*",
+      "*://*.google.pl/search*",
+      "*://*.google.co.th/search*"
+    ],
+    "css": ["block_ai_overview.css"],
+    "js": ["google.js"],
+    "run_at": "document_start"
+  },
+  {
+    "matches": ["*://*.youtube.com/*"],
+    "js": ["youtube_main.js"],
+    "world": "MAIN"
+  },
+  {
+    "matches": ["*://*.youtube.com/*"],
+    "js": ["youtube_isolated.js"]
+  }
+  ]
+}
