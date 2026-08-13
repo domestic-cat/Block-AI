@@ -42,19 +42,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         actionRow.style.display = "flex";
 
         chrome.storage.local.get(["reportedVideos", "blockedVideos"], (res) => {
-            const reported = res.reportedVideos || {};
-            const blocked = res.blockedVideos || {};
-
-            if (reported[currentVideoId]) {
-                reportBtn.disabled = true;
-                reportBtn.textContent = "Reported";
-            }
-
-            // Reporting also blocks
-            if (blocked[currentVideoId]) {
-                blockBtn.disabled = true;
-                blockBtn.textContent = "Blocked";
-            }
+            renderVideoButtons(res.reportedVideos || {}, res.blockedVideos || {});
         });
         chrome.tabs.sendMessage(tab.id, { type: "BLOCKAI_RESOLVE_CHANNEL", videoId: currentVideoId }, (res) => {
             if (chrome.runtime.lastError) return; // no content script here, or it's not ready
@@ -75,37 +63,70 @@ function showCreatorSection(channelKey, channelName) {
     creatorActionRow.style.display = "flex";
 
     chrome.storage.local.get(["reportedChannels", "blockedChannels"], (res) => {
-        const reported = res.reportedChannels || {};
-        const blocked = res.blockedChannels || {};
-
-        if (reported[channelKey]) {
-            reportCreatorBtn.disabled = true;
-            reportCreatorBtn.textContent = "Reported";
-        }
-
-        if (blocked[channelKey]) {
-            blockCreatorBtn.disabled = true;
-            blockCreatorBtn.textContent = "Blocked";
-        }
+        renderCreatorButtons(res.reportedChannels || {}, res.blockedChannels || {});
     });
+}
+
+// Reporting also blocks so the GUI should reflect that
+function renderVideoButtons(reported, blocked) {
+    const isReported = !!reported[currentVideoId];
+    const isBlocked = !!blocked[currentVideoId];
+
+    reportBtn.disabled = false;
+    reportBtn.textContent = isReported ? "Undo" : "Flag & Block";
+    reportBtn.classList.toggle("is-active", isReported);
+
+    if (isReported) {
+        blockBtn.disabled = true;
+        blockBtn.textContent = "Blocked";
+        blockBtn.classList.remove("is-active");
+    } else {
+        blockBtn.disabled = false;
+        blockBtn.textContent = isBlocked ? "Undo" : "Block";
+        blockBtn.classList.toggle("is-active", isBlocked);
+    }
+}
+
+function renderCreatorButtons(reported, blocked) {
+    const isReported = !!reported[currentChannelKey];
+    const isBlocked = !!blocked[currentChannelKey];
+
+    reportCreatorBtn.disabled = false;
+    reportCreatorBtn.textContent = isReported ? "Undo" : "Flag & Block";
+    reportCreatorBtn.classList.toggle("is-active", isReported);
+
+    if (isReported) {
+        blockCreatorBtn.disabled = true;
+        blockCreatorBtn.textContent = "Blocked";
+        blockCreatorBtn.classList.remove("is-active");
+    } else {
+        blockCreatorBtn.disabled = false;
+        blockCreatorBtn.textContent = isBlocked ? "Undo" : "Block";
+        blockCreatorBtn.classList.toggle("is-active", isBlocked);
+    }
 }
 
 reportBtn.addEventListener("click", () => {
     if (!currentVideoId || reportBtn.disabled) return;
 
-    reportBtn.disabled = true;
-    reportBtn.textContent = "Reported";
-    blockBtn.disabled = true;
-    blockBtn.textContent = "Blocked";
-
     chrome.storage.local.get(["reportedVideos", "blockedVideos"], (res) => {
         const reported = res.reportedVideos || {};
         const blocked = res.blockedVideos || {};
 
+        if (reported[currentVideoId]) {
+            // Undo. We can't retract a flag already sent to the backend, but this clears
+            // your personal report/block state so the video shows again for you.
+            delete reported[currentVideoId];
+            delete blocked[currentVideoId];
+            chrome.storage.local.set({ reportedVideos: reported, blockedVideos: blocked }, () => {
+                renderVideoButtons(reported, blocked);
+            });
+            return;
+        }
+
         reported[currentVideoId] = true;
 
         const existing = blocked[currentVideoId] || {};
-
         let source = "user_report";
         if (existing.source === "badge" || existing.aiLabelText) {
             source = "badge_and_reported";
@@ -119,64 +140,122 @@ reportBtn.addEventListener("click", () => {
             flaggedAt: existing.flaggedAt || Date.now()
         };
 
-        chrome.storage.local.set({ reportedVideos: reported, blockedVideos: blocked });
-    });
-    chrome.runtime.sendMessage({
-        type: "BLOCKAI_SUBMIT_FLAG",
-        targetType: "post",
-        platform: "youtube",
-        nativeId: currentVideoId,
-        evidenceText: "Reported via popup while viewing the video",
+        chrome.storage.local.set({ reportedVideos: reported, blockedVideos: blocked }, () => {
+            renderVideoButtons(reported, blocked);
+        });
+        chrome.runtime.sendMessage({
+            type: "BLOCKAI_SUBMIT_FLAG",
+            targetType: "post",
+            platform: "youtube",
+            nativeId: currentVideoId,
+            evidenceText: "Reported via popup while viewing the video",
+        });
     });
 });
 
 blockBtn.addEventListener("click", () => {
     if (!currentVideoId || blockBtn.disabled) return;
 
-    blockBtn.disabled = true;
-    blockBtn.textContent = "Blocked";
-
-    chrome.storage.local.get(["blockedVideos"], (res) => {
+    chrome.storage.local.get(["blockedVideos", "reportedVideos"], (res) => {
         const blocked = res.blockedVideos || {};
-        const existing = blocked[currentVideoId] || {};
+        const reported = res.reportedVideos || {};
 
-        let source = "user_block";
-        if (existing.source === "badge" || existing.aiLabelText) {
-            source = "badge_and_blocked";
-        } else if (["user_report", "community", "badge_and_reported"].includes(existing.source)) {
-            source = existing.source;
+        if (blocked[currentVideoId]) {
+            delete blocked[currentVideoId];
+            chrome.storage.local.set({ blockedVideos: blocked }, () => {
+                renderVideoButtons(reported, blocked);
+            });
+            return;
         }
 
         blocked[currentVideoId] = {
-            ...existing,
             isShort: currentVideoIsShort,
-            source: source,
-            flaggedAt: existing.flaggedAt || Date.now()
+            source: "user_block",
+            flaggedAt: Date.now()
         };
 
-        chrome.storage.local.set({ blockedVideos: blocked });
+        chrome.storage.local.set({ blockedVideos: blocked }, () => {
+            renderVideoButtons(reported, blocked);
+        });
     });
     // no flag, only block
 });
 
+// Flagging/blocking a creator by nature also flags/blocks the video 
+function reportCurrentVideoAsSideEffect() {
+    if (!currentVideoId) return;
+    chrome.storage.local.get(["reportedVideos", "blockedVideos"], (res) => {
+        const reported = res.reportedVideos || {};
+        const blocked = res.blockedVideos || {};
+        if (reported[currentVideoId]) return;
+
+        reported[currentVideoId] = true;
+        const existing = blocked[currentVideoId] || {};
+        let source = "user_report";
+        if (existing.source === "badge" || existing.aiLabelText) {
+            source = "badge_and_reported";
+        }
+        blocked[currentVideoId] = {
+            ...existing,
+            isShort: currentVideoIsShort,
+            source,
+            reportedAt: Date.now(),
+            flaggedAt: existing.flaggedAt || Date.now()
+        };
+
+        chrome.storage.local.set({ reportedVideos: reported, blockedVideos: blocked }, () => {
+            renderVideoButtons(reported, blocked);
+        });
+        chrome.runtime.sendMessage({
+            type: "BLOCKAI_SUBMIT_FLAG",
+            targetType: "post",
+            platform: "youtube",
+            nativeId: currentVideoId,
+            evidenceText: "Reported via popup (creator flagged)",
+        });
+    });
+}
+
+function blockCurrentVideoAsSideEffect() {
+    if (!currentVideoId) return;
+    chrome.storage.local.get(["blockedVideos", "reportedVideos"], (res) => {
+        const blocked = res.blockedVideos || {};
+        const reported = res.reportedVideos || {};
+        if (blocked[currentVideoId] || reported[currentVideoId]) return;
+
+        blocked[currentVideoId] = {
+            isShort: currentVideoIsShort,
+            source: "user_block",
+            flaggedAt: Date.now()
+        };
+
+        chrome.storage.local.set({ blockedVideos: blocked }, () => {
+            renderVideoButtons(reported, blocked);
+        });
+    });
+    // no flag, only block
+}
+
 reportCreatorBtn.addEventListener("click", () => {
     if (!currentChannelKey || reportCreatorBtn.disabled) return;
-
-    reportCreatorBtn.disabled = true;
-    reportCreatorBtn.textContent = "Reported";
-    blockCreatorBtn.disabled = true;
-    blockCreatorBtn.textContent = "Blocked";
 
     chrome.storage.local.get(["reportedChannels", "blockedChannels"], (res) => {
         const reported = res.reportedChannels || {};
         const blocked = res.blockedChannels || {};
-        const existing = blocked[currentChannelKey] || {};
 
+        if (reported[currentChannelKey]) {
+            delete reported[currentChannelKey];
+            delete blocked[currentChannelKey];
+            chrome.storage.local.set({ reportedChannels: reported, blockedChannels: blocked }, () => {
+                renderCreatorButtons(reported, blocked);
+            });
+            return;
+        }
+
+        const existing = blocked[currentChannelKey] || {};
         let source = "user_report";
         if (existing.source === "badge") {
             source = "badge_and_reported";
-        } else if (existing.source === "community" || existing.source === "badge_and_reported") {
-            source = existing.source;
         }
 
         reported[currentChannelKey] = true;
@@ -187,41 +266,44 @@ reportCreatorBtn.addEventListener("click", () => {
             flaggedAt: existing.flaggedAt || Date.now()
         };
 
-        chrome.storage.local.set({ reportedChannels: reported, blockedChannels: blocked });
-    });
-    chrome.runtime.sendMessage({
-        type: "BLOCKAI_SUBMIT_FLAG",
-        targetType: "creator",
-        platform: "youtube",
-        nativeId: currentChannelKey,
-        evidenceText: "Reported via popup",
+        chrome.storage.local.set({ reportedChannels: reported, blockedChannels: blocked }, () => {
+            renderCreatorButtons(reported, blocked);
+        });
+        chrome.runtime.sendMessage({
+            type: "BLOCKAI_SUBMIT_FLAG",
+            targetType: "creator",
+            platform: "youtube",
+            nativeId: currentChannelKey,
+            evidenceText: "Reported via popup",
+        });
+        reportCurrentVideoAsSideEffect();
     });
 });
 
 blockCreatorBtn.addEventListener("click", () => {
     if (!currentChannelKey || blockCreatorBtn.disabled) return;
 
-    blockCreatorBtn.disabled = true;
-    blockCreatorBtn.textContent = "Blocked";
-
-    chrome.storage.local.get(["blockedChannels"], (res) => {
+    chrome.storage.local.get(["blockedChannels", "reportedChannels"], (res) => {
         const blocked = res.blockedChannels || {};
-        const existing = blocked[currentChannelKey] || {};
+        const reported = res.reportedChannels || {};
 
-        let source = "user_block";
-        if (existing.source === "badge") {
-            source = "badge_and_blocked";
-        } else if (["user_report", "community", "badge_and_reported"].includes(existing.source)) {
-            source = existing.source;
+        if (blocked[currentChannelKey]) {
+            delete blocked[currentChannelKey];
+            chrome.storage.local.set({ blockedChannels: blocked }, () => {
+                renderCreatorButtons(reported, blocked);
+            });
+            return;
         }
 
         blocked[currentChannelKey] = {
-            ...existing,
-            source,
-            flaggedAt: existing.flaggedAt || Date.now()
+            source: "user_block",
+            flaggedAt: Date.now()
         };
 
-        chrome.storage.local.set({ blockedChannels: blocked });
+        chrome.storage.local.set({ blockedChannels: blocked }, () => {
+            renderCreatorButtons(reported, blocked);
+        });
+        blockCurrentVideoAsSideEffect();
     });
     // no flag, only block
 });

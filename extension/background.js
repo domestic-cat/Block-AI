@@ -6,18 +6,20 @@ function log(...args) { if (BLOCKAI_DEBUG) console.log(...args); }
 
 const BLOCKAI_API_BASE = "https://block-ai-api.blockai.workers.dev";
 
-const REPORT_VIDEO_LINK_ID = "report-ai-video-link";
+// on a video, 3 context menu options. On a channel page, 2 options
+REPORT_VIDEO_LINK_ID = "report-ai-video-link";
 const REPORT_VIDEO_PAGE_ID = "report-ai-video-page";
 const REPORT_CHANNEL_LINK_ID = "report-ai-channel-link";
 const REPORT_CHANNEL_PAGE_ID = "report-ai-channel-page";
-
-// "Block (don't report" submenu
-const BLOCK_PARENT_LINK_ID = "block-ai-parent-link";
 const BLOCK_VIDEO_LINK_ID = "block-ai-video-link";
-const BLOCK_CREATOR_LINK_ID = "block-ai-creator-link";
-const BLOCK_PARENT_PAGE_ID = "block-ai-parent-page";
 const BLOCK_VIDEO_PAGE_ID = "block-ai-video-page";
+const BLOCK_CREATOR_LINK_ID = "block-ai-creator-link";
 const BLOCK_CREATOR_PAGE_ID = "block-ai-creator-page";
+
+const REPORT_VIDEO_TITLE = "Flag and block AI video";
+const BLOCK_VIDEO_TITLE = "Block video (not AI)";
+const BLOCK_CREATOR_TITLE = "Block creator (not AI)";
+const REPORT_CHANNEL_TITLE = "Flag AI creator";
 
 const VIDEO_URL_PATTERNS = [
   "*://*.youtube.com/watch?v=*",
@@ -45,76 +47,67 @@ function setUpContextMenus() {
     // "link" contexts are filtered by targetUrlPatterns
     chrome.contextMenus.create({
       id: REPORT_VIDEO_LINK_ID,
-      title: "Flag AI Content",
+      title: REPORT_VIDEO_TITLE,
       contexts: ["link"],
       targetUrlPatterns: VIDEO_URL_PATTERNS
     });
     chrome.contextMenus.create({
-      id: REPORT_CHANNEL_LINK_ID,
-      title: "Flag AI Creator",
+      id: BLOCK_VIDEO_LINK_ID,
+      title: BLOCK_VIDEO_TITLE,
       contexts: ["link"],
-      targetUrlPatterns: CHANNEL_URL_PATTERNS
-    });
-
-    // "page" contexts (right-clicking blank space i.e.. the player itself) have no target element, 
-    // so it doesn't use targetUrlPatterns, just documentUrlPatterns 
-    chrome.contextMenus.create({
-      id: REPORT_VIDEO_PAGE_ID,
-      title: "Flag AI Content",
-      contexts: ["page"],
-      documentUrlPatterns: VIDEO_URL_PATTERNS
+      targetUrlPatterns: VIDEO_URL_PATTERNS
     });
     chrome.contextMenus.create({
-      id: REPORT_CHANNEL_PAGE_ID,
-      title: "Flag AI Creator",
-      contexts: ["page"],
-      documentUrlPatterns: CHANNEL_URL_PATTERNS
-    });
-
-    // Block (don't report) submenu 
-    chrome.contextMenus.create({
-      id: BLOCK_PARENT_LINK_ID,
-      title: "Block (Don't Flag)",
+      id: BLOCK_CREATOR_LINK_ID,
+      title: BLOCK_CREATOR_TITLE,
       contexts: ["link"],
       targetUrlPatterns: ALL_URL_PATTERNS
     });
     chrome.contextMenus.create({
-      id: BLOCK_VIDEO_LINK_ID,
-      parentId: BLOCK_PARENT_LINK_ID,
-      title: "This Video",
-      contexts: ["link"]
-    });
-    chrome.contextMenus.create({
-      id: BLOCK_CREATOR_LINK_ID,
-      parentId: BLOCK_PARENT_LINK_ID,
-      title: "This Creator",
-      contexts: ["link"]
+      id: REPORT_CHANNEL_LINK_ID,
+      title: REPORT_CHANNEL_TITLE,
+      contexts: ["link"],
+      targetUrlPatterns: CHANNEL_URL_PATTERNS
     });
 
+    // "page" contexts (right-clicking blank space i.e.. the player itself) have no target element,
+    // so it doesn't use targetUrlPatterns, just documentUrlPatterns
     chrome.contextMenus.create({
-      id: BLOCK_PARENT_PAGE_ID,
-      title: "Block (Don't Flag)",
+      id: REPORT_VIDEO_PAGE_ID,
+      title: REPORT_VIDEO_TITLE,
+      contexts: ["page"],
+      documentUrlPatterns: VIDEO_URL_PATTERNS
+    });
+    chrome.contextMenus.create({
+      id: BLOCK_VIDEO_PAGE_ID,
+      title: BLOCK_VIDEO_TITLE,
+      contexts: ["page"],
+      documentUrlPatterns: VIDEO_URL_PATTERNS
+    });
+    chrome.contextMenus.create({
+      id: BLOCK_CREATOR_PAGE_ID,
+      title: BLOCK_CREATOR_TITLE,
       contexts: ["page"],
       documentUrlPatterns: ALL_URL_PATTERNS
     });
     chrome.contextMenus.create({
-      id: BLOCK_VIDEO_PAGE_ID,
-      parentId: BLOCK_PARENT_PAGE_ID,
-      title: "This Video",
-      contexts: ["page"]
-    });
-    chrome.contextMenus.create({
-      id: BLOCK_CREATOR_PAGE_ID,
-      parentId: BLOCK_PARENT_PAGE_ID,
-      title: "This Creator",
-      contexts: ["page"]
+      id: REPORT_CHANNEL_PAGE_ID,
+      title: REPORT_CHANNEL_TITLE,
+      contexts: ["page"],
+      documentUrlPatterns: CHANNEL_URL_PATTERNS
     });
   });
 }
 
+function ensureAlarm(name, options) {
+  chrome.alarms.get(name, (existing) => {
+    if (!existing) chrome.alarms.create(name, options);
+  });
+}
+
 function setUpAlarms() {
-  chrome.alarms.create(FLAG_FLUSH_ALARM, { periodInMinutes: FLAG_FLUSH_PERIOD_MINUTES });
-  chrome.alarms.create(PRUNE_ALARM, { periodInMinutes: PRUNE_PERIOD_MINUTES });
+  ensureAlarm(FLAG_FLUSH_ALARM, { periodInMinutes: FLAG_FLUSH_PERIOD_MINUTES });
+  ensureAlarm(PRUNE_ALARM, { periodInMinutes: PRUNE_PERIOD_MINUTES });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -165,7 +158,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// "Block (don't report)" handlers 
+// "Block (don't report)" handlers
 async function handleBlockVideoClick(info) {
   const targetUrl = info.linkUrl || info.pageUrl || "";
   const videoId = extractVideoId(targetUrl);
@@ -182,11 +175,11 @@ async function handleBlockCreatorClick(info, tab) {
   const targetUrl = info.linkUrl || info.pageUrl || "";
   let channelKey = extractChannelKey(targetUrl);
   let channelName = null;
+  const videoId = extractVideoId(targetUrl);
 
   if (!channelKey) {
     // This was a video link/page, not a channel one so the URL alone doesn't expose the creator
     // so it asks the content script
-    const videoId = extractVideoId(targetUrl);
     if (videoId && tab?.id != null) {
       try {
         const res = await chrome.tabs.sendMessage(tab.id, { type: "BLOCKAI_RESOLVE_CHANNEL", videoId });
@@ -200,6 +193,8 @@ async function handleBlockCreatorClick(info, tab) {
 
   if (channelKey) {
     blockCreatorLocally(channelKey, channelName);
+    // Blocking a creator from a video's own page also blocks that video
+    if (videoId) blockVideoLocally(videoId, targetUrl);
   } else {
     console.warn("[Block AI] 'Block this Creator' clicked but no creator could be resolved from this click.");
   }

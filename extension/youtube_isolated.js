@@ -22,25 +22,26 @@ chrome.storage.onChanged.addListener((changes, area) => {
       isYoutubeAiBlockerEnabled = changes.youtubeAiState.newValue !== "disabled";
       log("[Block AI] Toggle state changed:", isYoutubeAiBlockerEnabled);
       if (!isYoutubeAiBlockerEnabled) {
-        document.querySelectorAll('[data-block-ai-checked="hidden"]').forEach(card => {
-          card.style.display = '';
-          card.style.width = '';
-          card.style.minWidth = '';
-          card.style.margin = '';
-          card.style.padding = '';
-          card.removeAttribute('data-block-ai-checked');
+        // Only reverse hides that came from automatic detection/community verdict.
+        // Cards the user personally reported or blocked stay hidden.
+        document.querySelectorAll('[data-block-ai-checked="hidden"]:not([data-block-ai-manual="1"])').forEach(card => {
+          unhideCard(card);
         });
       } else {
         filterFeeds();
       }
     }
     if (changes.blockedVideos) {
+      const oldVal = changes.blockedVideos.oldValue || {};
       cachedBlockedVideos = changes.blockedVideos.newValue || {};
+      unhideRemovedEntries('video', oldVal, cachedBlockedVideos);
       filterFeeds();
       trySkipIfCurrentShortIsBlocked();
     }
     if (changes.blockedChannels) {
+      const oldVal = changes.blockedChannels.oldValue || {};
       cachedBlockedChannels = changes.blockedChannels.newValue || {};
+      unhideRemovedEntries('channel', oldVal, cachedBlockedChannels);
       filterFeeds();
       trySkipIfCurrentShortIsBlocked();
     }
@@ -65,7 +66,20 @@ function channelIsBlocking(entry) {
     entry.source === "community" ||
     entry.source === "badge_and_reported" ||
     entry.source === "user_block" ||
-    entry.source === "badge_and_blocked"
+    entry.source === "badge_and_blocked" ||
+    entry.source === "badge"
+  );
+}
+
+// a "manual" source means the user blocked this themselves.
+// "badge" and "community" are the two automatic sources that the "Generative AI on YT" toggle controls. 
+// The manual personal blocklist on the other hand was done on purpose so it should apply even if switched off.
+function isManualSource(source) {
+  return (
+    source === "user_report" ||
+    source === "user_block" ||
+    source === "badge_and_reported" ||
+    source === "badge_and_blocked"
   );
 }
 
@@ -121,11 +135,13 @@ window.addEventListener('message', (event) => {
       };
 
       const channelKey = canonicalizeChannelKey(data.channelId);
+      let channelNewlyBadged = false;
       if (channelKey) {
         const existingChannel = cachedBlockedChannels[channelKey] || {};
         const channelSource = existingChannel.source === "user_report"
           ? "badge_and_reported"
           : (existingChannel.source || "badge");
+        channelNewlyBadged = channelSource === "badge" && existingChannel.source !== "badge";
 
         cachedBlockedChannels[channelKey] = {
           ...existingChannel,
@@ -142,6 +158,39 @@ window.addEventListener('message', (event) => {
         log(`[Block AI] Successfully cached and persisted ${data.isShort ? 'Short' : 'Video'}:`, data.videoId);
         filterFeeds();
       });
+
+      // AI badge also submits a flag automatically.
+      if (newSource === "badge") {
+        chrome.storage.local.get(["reportedVideos"], (res) => {
+          const reportedVideos = res.reportedVideos || {};
+          reportedVideos[data.videoId] = true;
+          chrome.storage.local.set({ reportedVideos });
+        });
+        chrome.runtime.sendMessage({
+          type: "BLOCKAI_SUBMIT_FLAG",
+          targetType: "post",
+          platform: "youtube",
+          nativeId: data.videoId,
+          evidenceText: `Auto-detected via on-page AI content label: "${data.aiLabelText}"`,
+        });
+      }
+
+      // badge detections also flag the creator, oof. their loss.
+      // meant to only fire once per channel (channelNewlyBadged)
+      if (channelKey && channelNewlyBadged) {
+        chrome.storage.local.get(["reportedChannels"], (res) => {
+          const reportedChannels = res.reportedChannels || {};
+          reportedChannels[channelKey] = true;
+          chrome.storage.local.set({ reportedChannels });
+        });
+        chrome.runtime.sendMessage({
+          type: "BLOCKAI_SUBMIT_FLAG",
+          targetType: "creator",
+          platform: "youtube",
+          nativeId: channelKey,
+          evidenceText: `Auto-detected via on-page AI content label on video: "${data.aiLabelText}"`,
+        });
+      }
     } else {
       log('[Block AI] Already logged in cache with full badge metadata.');
     }
@@ -167,15 +216,17 @@ function trySkipIfCurrentShortIsBlocked() {
   const currentId = location.pathname.split('/shorts/')[1]?.split('?')[0]?.split('#')[0];
   if (!currentId) return;
 
-  const videoBlocked = !!cachedBlockedVideos[currentId];
+  const videoEntry = cachedBlockedVideos[currentId];
+  const videoShouldSkip = !!videoEntry && (isManualSource(videoEntry.source) || isYoutubeAiBlockerEnabled);
 
   const channelKey =
     (currentWatchPageContext?.videoId === currentId && currentWatchPageContext.channelKey) ||
     videoIdToChannel[currentId]?.channelKey ||
     null;
-  const channelBlocked = channelIsBlocking(cachedBlockedChannels[channelKey]);
+  const channelEntry = cachedBlockedChannels[channelKey];
+  const channelShouldSkip = channelIsBlocking(channelEntry) && (isManualSource(channelEntry?.source) || isYoutubeAiBlockerEnabled);
 
-  if (videoBlocked || channelBlocked) {
+  if (videoShouldSkip || channelShouldSkip) {
     log("[Block AI] Currently-playing Short was just flagged, skipping:", currentId);
     skipActiveShort();
   }
@@ -272,15 +323,41 @@ function extractChannelKeyFromHref(href) {
   return null;
 }
 
-function hideElement(el) {
+function hideElement(el, { manual = false, videoId = null, channelKey = null } = {}) {
   if (!el) return;
   el.style.setProperty('display', 'none', 'important');
   el.dataset.blockAiChecked = 'hidden';
+  el.dataset.blockAiManual = manual ? '1' : '0';
+  if (videoId) el.dataset.blockAiVideoId = videoId;
+  if (channelKey) el.dataset.blockAiChannelKey = channelKey;
+}
+
+function unhideCard(card) {
+  card.style.display = '';
+  card.style.width = '';
+  card.style.minWidth = '';
+  card.style.margin = '';
+  card.style.padding = '';
+  card.removeAttribute('data-block-ai-checked');
+  card.removeAttribute('data-block-ai-manual');
+  card.removeAttribute('data-block-ai-video-id');
+  card.removeAttribute('data-block-ai-channel-key');
+}
+function unhideRemovedEntries(kind, oldMap, newMap) {
+  const removedIds = Object.keys(oldMap).filter((id) => {
+    const wasBlocking = kind === 'channel' ? channelIsBlocking(oldMap[id]) : !!oldMap[id];
+    const stillBlocking = kind === 'channel' ? channelIsBlocking(newMap[id]) : !!newMap[id];
+    return wasBlocking && !stillBlocking;
+  });
+  if (removedIds.length === 0) return;
+
+  const attr = kind === 'channel' ? 'blockAiChannelKey' : 'blockAiVideoId';
+  document.querySelectorAll('[data-block-ai-checked="hidden"]').forEach(card => {
+    if (removedIds.includes(card.dataset[attr])) unhideCard(card);
+  });
 }
 
 function filterFeeds() {
-  if (!isYoutubeAiBlockerEnabled) return;
-
   const gridItemContainerSelectors = [
     'ytd-rich-item-renderer',
     'ytd-video-renderer',
@@ -352,30 +429,36 @@ function filterFeeds() {
       videoIdToChannel[videoId] = { channelKey, channelName: channelLink?.textContent?.trim() || null };
     }
 
+    const channelEntry = channelKey ? cachedBlockedChannels[channelKey] : null;
+    const channelBlocking = channelIsBlocking(channelEntry);
+    const channelManual = isManualSource(channelEntry?.source);
+
     if (channelKey) {
-      if (channelIsBlocking(cachedBlockedChannels[channelKey])) {
-        hideElement(targetCard);
-        targetCard.dataset.blockAiChecked = 'hidden';
+      if (channelBlocking && (channelManual || isYoutubeAiBlockerEnabled)) {
+        hideElement(targetCard, { manual: channelManual, videoId, channelKey });
         log("[Block AI] Successfully hidden item from blocked channel:", channelKey);
         return;
       }
-      queueVerdictCheck("creator", channelKey);
+      if (isYoutubeAiBlockerEnabled) queueVerdictCheck("creator", channelKey);
     }
 
     if (!videoId) return;
 
-    if (cachedBlockedVideos[videoId]) {
-      hideElement(targetCard);
-      targetCard.dataset.blockAiChecked = 'hidden';
+    const videoEntry = cachedBlockedVideos[videoId];
+    const videoManual = isManualSource(videoEntry?.source);
+
+    if (videoEntry && (videoManual || isYoutubeAiBlockerEnabled)) {
+      hideElement(targetCard, { manual: videoManual, videoId, channelKey });
       log("[Block AI] Successfully hidden cached AI item:", videoId);
-    } else {
+    } else if (!videoEntry && isYoutubeAiBlockerEnabled) {
       queueVerdictCheck("post", videoId);
     }
   });
 
   document.querySelectorAll('.ytGridShelfViewModelGridShelfItem, yt-grid-shelf-view-model-grid-shelf-item').forEach(gridItem => {
-    if (gridItem.dataset.blockAiChecked === 'hidden' || gridItem.querySelector('[data-block-ai-checked="hidden"]')) {
-      hideElement(gridItem);
+    const hiddenChild = gridItem.dataset.blockAiChecked === 'hidden' ? gridItem : gridItem.querySelector('[data-block-ai-checked="hidden"]');
+    if (hiddenChild) {
+      hideElement(gridItem, { manual: hiddenChild.dataset.blockAiManual === '1' });
     }
   });
 }

@@ -23,7 +23,19 @@ let lastWatchStateWasAI = false;
 let watchCheckAttempts = 0;
 let watchCheckCompleted = false;
 let skipLockoutUntil = 0;
-let lastPostedChannelId = null; 
+let lastPostedChannelId = null;
+let lastPostedChannelName = null;
+
+function getWatchChannelInfoFromDom() {
+  const nameLink = document.querySelector(
+    'ytd-watch-metadata ytd-channel-name a, #owner ytd-channel-name a, #upload-info ytd-channel-name a'
+  );
+  const channelLink = nameLink || document.querySelector('ytd-video-owner-renderer a.yt-simple-endpoint');
+  const channelName = nameLink?.textContent?.trim() || null;
+  const href = channelLink?.getAttribute('href') || '';
+  const channelId = href ? href.replace(/^\/(channel\/|@)/, '').split('/')[0].split('?')[0] || null : null;
+  return { channelName, channelId };
+}
 
 function inspectWatchPage() {
   if (!window.location.pathname.includes('/watch')) return;
@@ -38,18 +50,23 @@ function inspectWatchPage() {
     watchCheckAttempts = 0;
     watchCheckCompleted = false;
     lastPostedChannelId = null;
+    lastPostedChannelName = null;
     log("[Block AI] Switched to new watch page, resetting inspection:", videoId);
   }
 
-  const currentChannelId = window.ytInitialPlayerResponse?.videoDetails?.channelId || null;
-  if (currentChannelId && currentChannelId !== lastPostedChannelId) {
+  const domChannel = getWatchChannelInfoFromDom();
+  const currentChannelId = domChannel.channelId || window.ytInitialPlayerResponse?.videoDetails?.channelId || null;
+  const currentChannelName = domChannel.channelName || window.ytInitialPlayerResponse?.videoDetails?.author || null;
+
+  if (currentChannelId && (currentChannelId !== lastPostedChannelId || currentChannelName !== lastPostedChannelName)) {
     lastPostedChannelId = currentChannelId;
+    lastPostedChannelName = currentChannelName;
     window.postMessage({
       type: 'BLOCK_AI_PAGE_CONTEXT',
       detail: {
         videoId,
         channelId: currentChannelId,
-        channelName: window.ytInitialPlayerResponse?.videoDetails?.author || null
+        channelName: currentChannelName
       }
     }, '*');
   }
@@ -67,18 +84,14 @@ function inspectWatchPage() {
     watchCheckCompleted = true;
     lastWatchStateWasAI = true;
 
-    const playerResponse = window.ytInitialPlayerResponse;
-    const channelId = playerResponse?.videoDetails?.channelId || null;
-    const channelName = playerResponse?.videoDetails?.author || null;
-
     log("[Block AI] Confirmed AI Watch Page via aria-label match:", videoId);
 
     window.postMessage({
       type: 'BLOCK_AI_INSPECTION_RESULT',
       detail: {
         videoId,
-        channelId,
-        channelName,
+        channelId: currentChannelId,
+        channelName: currentChannelName,
         isAI: true,
         aiLabelText: aiBadge.getAttribute('aria-label'),
         isShort: false

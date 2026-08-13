@@ -6,7 +6,7 @@ const QUORUM_RATIO = 0.02;                     // quorum grows to 2% of # of act
 const ACTIVE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // "active" = flagged something in the last 30 days
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const RATE_LIMIT_MAX = 20; // per flaggerId, per window
-const MIN_FLAGGER_AGE_MS = 24 * 60 * 60 * 1000; // flaggerIds should be at least 24 hours old
+const MIN_FLAGGER_AGE_MS = 6 * 60 * 60 * 1000; // flaggerIds should be at least 6 hours old
 
 // Quorum grows with the size of the active userbase
 function scaledQuorum(targetType, activeFlaggers) {
