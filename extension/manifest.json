@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Block AI on YouTube",
   "version": "1.0",
-  "description": "Blocks AI-generated videos and creators on YouTube and hides the AI Overview.",
+  "description": "Blocks AI-generated videos and creators on YouTube",
   "action": {
     "default_popup": "settings.html",
     "default_icon": "icon.png"
