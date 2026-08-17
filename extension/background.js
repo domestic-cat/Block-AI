@@ -1,4 +1,4 @@
-// Note to self: Compress-Archive -Path * -DestinationPath ..\Block-AI-extension.zip -Force
+// Note to self: cd extension, then: Compress-Archive -Path * -DestinationPath ../Block-AI-extension.zip
 
 // Flip to true for verbose console logging
 const BLOCKAI_DEBUG = false;
@@ -411,6 +411,32 @@ async function reportSelectorMiss(surface, detail) {
   }
 }
 
+// @handles aren't a reliable key so we depend upon the UC... id
+const CHANNEL_ID_RE = /"channelId":"(UC[\w-]{22})"/;
+
+async function resolveChannelHandle(handle) {
+  const { channelHandleResolutions = {} } = await chrome.storage.local.get({ channelHandleResolutions: {} });
+  if (channelHandleResolutions[handle]) return channelHandleResolutions[handle];
+
+  try {
+    const res = await fetch(`https://www.youtube.com/@${encodeURIComponent(handle)}`);
+    if (!res.ok) return null;
+    const html = await res.text();
+    const match = html.match(CHANNEL_ID_RE);
+    if (!match) return null;
+
+    const channelId = match[1];
+    const { channelHandleResolutions: latest = {} } = await chrome.storage.local.get({ channelHandleResolutions: {} });
+    latest[handle] = channelId;
+    await chrome.storage.local.set({ channelHandleResolutions: latest });
+    log("[Block AI] Resolved handle to canonical channel id:", handle, "->", channelId);
+    return channelId;
+  } catch (e) {
+    log("[Block AI] Failed to resolve handle:", handle, e);
+    return null;
+  }
+}
+
 async function checkVerdict(targetType, platform, nativeId) {
   try {
     const params = new URLSearchParams({ targetType, platform, nativeId });
@@ -485,6 +511,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "BLOCKAI_SUBMIT_FLAG") {
     queueFlagForBackend(message.targetType, message.platform, message.nativeId, message.evidenceText)
       .then(() => sendResponse({ ok: true, queued: true }));
+    return true;
+  }
+
+  if (message?.type === "BLOCKAI_RESOLVE_CHANNEL_HANDLE") {
+    resolveChannelHandle(message.handle).then((channelId) => sendResponse({ channelId }));
     return true;
   }
 

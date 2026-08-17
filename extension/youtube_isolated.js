@@ -1,5 +1,5 @@
 // Flip to true for verbose console logging
-const BLOCKAI_DEBUG = false;
+const BLOCKAI_DEBUG = true;
 function log(...args) { if (BLOCKAI_DEBUG) console.log(...args); }
 
 let isYoutubeAiBlockerEnabled = true;
@@ -8,11 +8,15 @@ let cachedBlockedChannels = {};
 
 const videoIdToChannel = {};
 let currentWatchPageContext = null; // { videoId, channelKey, channelName }
+const UC_ID_RE = /^UC[\w-]{22}$/;
+let handleResolutions = {};
+const handleResolutionRequested = new Set();
 
-chrome.storage.local.get(["youtubeAiState", "blockedVideos", "blockedChannels"], (res) => {
+chrome.storage.local.get(["youtubeAiState", "blockedVideos", "blockedChannels", "channelHandleResolutions"], (res) => {
   isYoutubeAiBlockerEnabled = res.youtubeAiState !== "disabled";
   cachedBlockedVideos = res.blockedVideos || {};
   cachedBlockedChannels = res.blockedChannels || {};
+  handleResolutions = res.channelHandleResolutions || {};
   filterFeeds();
 });
 
@@ -44,6 +48,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
       unhideRemovedEntries('channel', oldVal, cachedBlockedChannels);
       filterFeeds();
       trySkipIfCurrentShortIsBlocked();
+    }
+    if (changes.channelHandleResolutions) {
+      handleResolutions = changes.channelHandleResolutions.newValue || {};
+      // A handle we couldn't place before might now map to a channel we already know is
+      // blocked (or need to re-query) - re-scan so those cards get picked up.
+      filterFeeds();
     }
   }
 });
@@ -90,6 +100,32 @@ function canonicalizeChannelKey(raw) {
   if (/^UC[\w-]{22}$/.test(cleaned)) return cleaned;
   return cleaned.toLowerCase();
 }
+
+// Given a raw key from a link/handle, return the canonical UC id if we already know it
+// (either it's already a UC id, or we've previously resolved it), otherwise kick off a
+// background resolution (once per handle) and return the raw key as an interim fallback.
+function resolveCanonicalChannelKey(rawKey) {
+  if (!rawKey) return rawKey;
+  if (UC_ID_RE.test(rawKey)) return rawKey;
+
+  const resolved = handleResolutions[rawKey];
+  if (resolved) return resolved;
+
+  if (!handleResolutionRequested.has(rawKey)) {
+    handleResolutionRequested.add(rawKey);
+    chrome.runtime.sendMessage({ type: "BLOCKAI_RESOLVE_CHANNEL_HANDLE", handle: rawKey }, (response) => {
+      if (chrome.runtime.lastError) return;
+      if (response?.channelId) {
+        handleResolutions[rawKey] = response.channelId;
+        log("[Block AI] Resolved handle in this tab:", rawKey, "->", response.channelId);
+        filterFeeds();
+      }
+    });
+  }
+
+  return rawKey; // fallback until resolved
+}
+
 window.addEventListener('message', (event) => {
   if (event.source !== window || !event.data || event.data.type !== 'BLOCK_AI_PAGE_CONTEXT') return;
 
@@ -98,7 +134,7 @@ window.addEventListener('message', (event) => {
 
   currentWatchPageContext = {
     videoId,
-    channelKey: canonicalizeChannelKey(channelId),
+    channelKey: resolveCanonicalChannelKey(canonicalizeChannelKey(channelId)),
     channelName: channelName || null
   };
 });
@@ -134,7 +170,7 @@ window.addEventListener('message', (event) => {
         flaggedAt: existing.flaggedAt || Date.now()
       };
 
-      const channelKey = canonicalizeChannelKey(data.channelId);
+      const channelKey = resolveCanonicalChannelKey(canonicalizeChannelKey(data.channelId));
       let channelNewlyBadged = false;
       if (channelKey) {
         const existingChannel = cachedBlockedChannels[channelKey] || {};
@@ -297,8 +333,7 @@ document.addEventListener('yt-navigate-finish', trySkipIfCurrentShortIsBlocked);
 window.addEventListener('load', checkCurrentWatchPageVerdict);
 window.addEventListener('load', trySkipIfCurrentShortIsBlocked);
 
-
-// --- Feed filtering ------------------------------------------------------
+// this part filters the bad vids from your feed:
 
 let filterTimeout = null;
 function extractShortsVideoId(href) {
@@ -423,7 +458,8 @@ function filterFeeds() {
       }
     }
     const channelLink = targetCard.querySelector('a[href^="/@"], a[href*="/channel/"]');
-    const channelKey = channelLink ? extractChannelKeyFromHref(channelLink.getAttribute('href')) : null;
+    const rawChannelKey = channelLink ? extractChannelKeyFromHref(channelLink.getAttribute('href')) : null;
+    const channelKey = resolveCanonicalChannelKey(rawChannelKey);
 
     if (videoId && channelKey) {
       videoIdToChannel[videoId] = { channelKey, channelName: channelLink?.textContent?.trim() || null };

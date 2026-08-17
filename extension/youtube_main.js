@@ -55,7 +55,8 @@ function inspectWatchPage() {
   }
 
   const domChannel = getWatchChannelInfoFromDom();
-  const currentChannelId = domChannel.channelId || window.ytInitialPlayerResponse?.videoDetails?.channelId || null;
+  const apiChannelId = window.ytInitialPlayerResponse?.videoDetails?.channelId || null;
+  const currentChannelId = apiChannelId || domChannel.channelId || null;
   const currentChannelName = domChannel.channelName || window.ytInitialPlayerResponse?.videoDetails?.author || null;
 
   if (currentChannelId && (currentChannelId !== lastPostedChannelId || currentChannelName !== lastPostedChannelName)) {
