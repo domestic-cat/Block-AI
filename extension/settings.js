@@ -12,6 +12,8 @@ const creatorDivider = document.getElementById("creatorDivider");
 const creatorActionRow = document.getElementById("creatorActionRow");
 const creatorSectionLabel = document.getElementById("creatorSectionLabel");
 
+const UC_ID_RE = /^UC[\w-]{22}$/;
+
 let currentVideoId = null;
 let currentVideoIsShort = false;
 let currentChannelKey = null;
@@ -54,12 +56,27 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     }
 });
 
+// blocks are stored under the UC... id so resolve an @handle before showing the buttons
 function showCreatorSection(channelKey, channelName) {
+    const label = channelName || formatChannelLabel(channelKey);
+
+    if (UC_ID_RE.test(channelKey)) {
+        renderCreatorSection(channelKey, label);
+        return;
+    }
+
+    chrome.runtime.sendMessage({ type: "BLOCKAI_RESOLVE_CHANNEL_HANDLE", handle: channelKey }, (res) => {
+        const resolved = !chrome.runtime.lastError && res?.channelId;
+        renderCreatorSection(resolved || channelKey, label); // falls back to the handle
+    });
+}
+
+function renderCreatorSection(channelKey, label) {
     currentChannelKey = channelKey;
 
     creatorDivider.style.display = "block";
     creatorSectionLabel.style.display = "block";
-    creatorSectionLabel.textContent = `Creator: ${channelName || formatChannelLabel(channelKey)}`;
+    creatorSectionLabel.textContent = `Creator: ${label}`;
     creatorActionRow.style.display = "flex";
 
     chrome.storage.local.get(["reportedChannels", "blockedChannels"], (res) => {
@@ -67,8 +84,25 @@ function showCreatorSection(channelKey, channelName) {
     });
 }
 
+// block comes from youtube's AI label (alone or on top of a manual block)
+function isAiLabeled(entry) {
+    if (!entry) return false;
+    return !!entry.aiLabelText || ["badge", "badge_and_reported", "badge_and_blocked"].includes(entry.source);
+}
+
 // Reporting also blocks so the GUI should reflect that
 function renderVideoButtons(reported, blocked) {
+    // AI label is a hard stop, it'd get blocked again next visit anyway so no undo
+    if (isAiLabeled(blocked[currentVideoId])) {
+        reportBtn.disabled = true;
+        reportBtn.textContent = "AI-labeled";
+        reportBtn.classList.remove("is-active");
+        blockBtn.disabled = true;
+        blockBtn.textContent = "Blocked";
+        blockBtn.classList.remove("is-active");
+        return;
+    }
+
     const isReported = !!reported[currentVideoId];
     const isBlocked = !!blocked[currentVideoId];
 
@@ -118,12 +152,15 @@ reportBtn.addEventListener("click", () => {
             // your personal report/block state so the video shows again for you.
             delete reported[currentVideoId];
             delete blocked[currentVideoId];
+            setAllowed("allowedVideos", currentVideoId, true);
+            cancelPendingFlag("post", currentVideoId); // drop it if it's still queued
             chrome.storage.local.set({ reportedVideos: reported, blockedVideos: blocked }, () => {
                 renderVideoButtons(reported, blocked);
             });
             return;
         }
 
+        setAllowed("allowedVideos", currentVideoId, false);
         reported[currentVideoId] = true;
 
         const existing = blocked[currentVideoId] || {};
@@ -162,12 +199,14 @@ blockBtn.addEventListener("click", () => {
 
         if (blocked[currentVideoId]) {
             delete blocked[currentVideoId];
+            setAllowed("allowedVideos", currentVideoId, true);
             chrome.storage.local.set({ blockedVideos: blocked }, () => {
                 renderVideoButtons(reported, blocked);
             });
             return;
         }
 
+        setAllowed("allowedVideos", currentVideoId, false);
         blocked[currentVideoId] = {
             isShort: currentVideoIsShort,
             source: "user_block",
@@ -189,6 +228,7 @@ function reportCurrentVideoAsSideEffect() {
         const blocked = res.blockedVideos || {};
         if (reported[currentVideoId]) return;
 
+        setAllowed("allowedVideos", currentVideoId, false);
         reported[currentVideoId] = true;
         const existing = blocked[currentVideoId] || {};
         let source = "user_report";
@@ -223,6 +263,7 @@ function blockCurrentVideoAsSideEffect() {
         const reported = res.reportedVideos || {};
         if (blocked[currentVideoId] || reported[currentVideoId]) return;
 
+        setAllowed("allowedVideos", currentVideoId, false);
         blocked[currentVideoId] = {
             isShort: currentVideoIsShort,
             source: "user_block",
@@ -246,6 +287,8 @@ reportCreatorBtn.addEventListener("click", () => {
         if (reported[currentChannelKey]) {
             delete reported[currentChannelKey];
             delete blocked[currentChannelKey];
+            setAllowed("allowedChannels", currentChannelKey, true);
+            cancelPendingFlag("creator", currentChannelKey); // drop it if it's still queued
             chrome.storage.local.set({ reportedChannels: reported, blockedChannels: blocked }, () => {
                 renderCreatorButtons(reported, blocked);
             });
@@ -258,6 +301,7 @@ reportCreatorBtn.addEventListener("click", () => {
             source = "badge_and_reported";
         }
 
+        setAllowed("allowedChannels", currentChannelKey, false);
         reported[currentChannelKey] = true;
         blocked[currentChannelKey] = {
             ...existing,
@@ -289,12 +333,14 @@ blockCreatorBtn.addEventListener("click", () => {
 
         if (blocked[currentChannelKey]) {
             delete blocked[currentChannelKey];
+            setAllowed("allowedChannels", currentChannelKey, true);
             chrome.storage.local.set({ blockedChannels: blocked }, () => {
                 renderCreatorButtons(reported, blocked);
             });
             return;
         }
 
+        setAllowed("allowedChannels", currentChannelKey, false);
         blocked[currentChannelKey] = {
             source: "user_block",
             flaggedAt: Date.now()
@@ -307,6 +353,26 @@ blockCreatorBtn.addEventListener("click", () => {
     });
     // no flag, only block
 });
+
+// Undo = show me this again. remember it so a community verdict doesn't re-hide it
+// (an AI label still blocks it)
+function setAllowed(mapName, id, isAllowed) {
+    chrome.storage.local.get([mapName], (res) => {
+        const map = res[mapName] || {};
+        if (isAllowed) {
+            map[id] = Date.now();
+        } else if (Object.hasOwn(map, id)) {
+            delete map[id];
+        } else {
+            return; // nothing to change
+        }
+        chrome.storage.local.set({ [mapName]: map });
+    });
+}
+
+function cancelPendingFlag(targetType, nativeId) {
+    chrome.runtime.sendMessage({ type: "BLOCKAI_CANCEL_FLAG", targetType, platform: "youtube", nativeId });
+}
 
 function extractVideoId(urlStr) {
     try {
@@ -338,8 +404,14 @@ function extractChannelKey(urlStr) {
 
 function canonicalizeChannelKey(raw) {
     if (!raw) return null;
-    const cleaned = raw.replace(/^@/, "");
-    if (/^UC[\w-]{22}$/.test(cleaned)) return cleaned; // stable id - keep case
+    let cleaned = raw.replace(/^@/, "");
+    if (UC_ID_RE.test(cleaned)) return cleaned; // stable id - keep case
+    // non-Latin handles come percent-encoded, decode so they don't get encoded twice
+    try {
+        cleaned = decodeURIComponent(cleaned);
+    } catch (e) {
+        // leave it
+    }
     return cleaned.toLowerCase(); // handle - case-insensitive
 }
 

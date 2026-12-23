@@ -26,6 +26,47 @@ let skipLockoutUntil = 0;
 let lastPostedChannelId = null;
 let lastPostedChannelName = null;
 
+// a label inside a recommendation card belongs to that card, not the video being watched
+const FEED_CARD_SELECTOR = [
+  'ytd-compact-video-renderer',
+  'ytd-rich-item-renderer',
+  'ytd-video-renderer',
+  'ytd-grid-video-renderer',
+  'ytd-reel-item-renderer',
+  'ytd-shorts-lockup-view-model',
+  'yt-lockup-view-model',
+  'ytm-shorts-lockup-view-model-v2'
+].join(', ');
+
+function findWatchPageAiBadge() {
+  for (const badge of document.querySelectorAll(AI_BADGE_SELECTOR)) {
+    if (!badge.closest(FEED_CARD_SELECTOR)) return badge;
+  }
+  return null;
+}
+
+// ytInitialPlayerResponse only updates on a full page load, after clicking to another video
+// it still describes the old one. only trust player data that names this video
+function getPlayerVideoDetails(videoId) {
+  const candidates = [];
+  // the live players do keep up (movie_player on watch pages, shorts-player on shorts)
+  for (const playerId of ['movie_player', 'shorts-player']) {
+    try {
+      candidates.push(document.getElementById(playerId)?.getPlayerResponse?.()?.videoDetails);
+    } catch (e) {
+      // player not ready yet
+    }
+  }
+  candidates.push(window.ytInitialPlayerResponse?.videoDetails);
+  return candidates.find((details) => details && details.videoId === videoId) || null;
+}
+
+// the owner link lags after navigating too. ytd-watch-flexy has the id of the video it rendered
+function watchDomIsForVideo(videoId) {
+  const renderedId = document.querySelector('ytd-watch-flexy')?.getAttribute('video-id');
+  return !renderedId || renderedId === videoId;
+}
+
 function getWatchChannelInfoFromDom() {
   const nameLink = document.querySelector(
     'ytd-watch-metadata ytd-channel-name a, #owner ytd-channel-name a, #upload-info ytd-channel-name a'
@@ -54,10 +95,13 @@ function inspectWatchPage() {
     log("[Block AI] Switched to new watch page, resetting inspection:", videoId);
   }
 
-  const domChannel = getWatchChannelInfoFromDom();
-  const apiChannelId = window.ytInitialPlayerResponse?.videoDetails?.channelId || null;
-  const currentChannelId = apiChannelId || domChannel.channelId || null;
-  const currentChannelName = domChannel.channelName || window.ytInitialPlayerResponse?.videoDetails?.author || null;
+  const playerDetails = getPlayerVideoDetails(videoId);
+  const domIsCurrent = watchDomIsForVideo(videoId);
+  const domChannel = domIsCurrent
+    ? getWatchChannelInfoFromDom()
+    : { channelName: null, channelId: null };
+  const currentChannelId = playerDetails?.channelId || domChannel.channelId || null;
+  const currentChannelName = playerDetails?.author || domChannel.channelName || null;
 
   if (currentChannelId && (currentChannelId !== lastPostedChannelId || currentChannelName !== lastPostedChannelName)) {
     lastPostedChannelId = currentChannelId;
@@ -75,12 +119,16 @@ function inspectWatchPage() {
   // If a poll has already completed for this video, stop polling until the video changes
   if (watchCheckCompleted) return;
 
+  // after clicking to another video the page still shows the old video's details (AI label included)
+  // for a second or two, so wait until it catches up
+  if (!domIsCurrent) return;
+
   watchCheckAttempts++;
 
   // Ignore the first few cycles to prevent false positives from stale DOM
   if (watchCheckAttempts < 3) return;
 
-  const aiBadge = document.querySelector(AI_BADGE_SELECTOR);
+  const aiBadge = findWatchPageAiBadge();
   if (aiBadge) {
     watchCheckCompleted = true;
     lastWatchStateWasAI = true;
@@ -111,6 +159,15 @@ function getChannelInfo(shortElement) {
   const channelId = rawHref.replace(/^\/(channel\/|@)/, '').split('/')[0].split('?')[0] || null;
   return { channelName, channelId };
 }
+// the shorts player has the creator's UC... id, the page link only has the @handle
+function getShortChannelInfo(shortElement, videoId) {
+  const fromDom = getChannelInfo(shortElement);
+  const player = getPlayerVideoDetails(videoId);
+  return {
+    channelName: fromDom.channelName || player?.author || null,
+    channelId: player?.channelId || fromDom.channelId
+  };
+}
 function inspectShortsFeed() {
   if (!window.location.pathname.includes('/shorts/')) return;
 
@@ -137,13 +194,12 @@ function inspectShortsFeed() {
     skipLockoutUntil = Date.now() + 700; 
     log("[Block AI] Scroll complete (bg-image confirmed). Swiped to new Short, inspecting:", videoIdMatch);
 
-    const { channelName, channelId } = getChannelInfo(activeContainer);
-    if (channelId) {
-      window.postMessage({
-        type: 'BLOCK_AI_PAGE_CONTEXT',
-        detail: { videoId: videoIdMatch, channelId, channelName }
-      }, '*');
-    }
+    // post even without a creator so the other script can ask for this short's verdict
+    const { channelName, channelId } = getShortChannelInfo(activeContainer, videoIdMatch);
+    window.postMessage({
+      type: 'BLOCK_AI_PAGE_CONTEXT',
+      detail: { videoId: videoIdMatch, channelId, channelName }
+    }, '*');
     return;
   }
 
@@ -164,7 +220,7 @@ const badgeVideoId = badgeHref.split('/shorts/')[1]?.split('?')[0] || videoIdMat
       lastShortStateWasAI = true; 
       skipLockoutUntil = Date.now() + 3000; 
       
-      const { channelName, channelId } = getChannelInfo(activeContainer);
+      const { channelName, channelId } = getShortChannelInfo(activeContainer, videoIdMatch);
       log("[Block AI] Confirmed AI Short via verified bg-image/badge match:", videoIdMatch);
 
       window.postMessage({

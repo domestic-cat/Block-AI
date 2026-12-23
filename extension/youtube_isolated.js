@@ -1,10 +1,14 @@
 // Flip to true for verbose console logging
-const BLOCKAI_DEBUG = true;
+const BLOCKAI_DEBUG = false;
 function log(...args) { if (BLOCKAI_DEBUG) console.log(...args); }
 
 let isYoutubeAiBlockerEnabled = true;
 let cachedBlockedVideos = {};
 let cachedBlockedChannels = {};
+
+// stuff the user un-blocked with Undo, community verdicts leave these alone
+let cachedAllowedVideos = {};
+let cachedAllowedChannels = {};
 
 const videoIdToChannel = {};
 let currentWatchPageContext = null; // { videoId, channelKey, channelName }
@@ -12,16 +16,23 @@ const UC_ID_RE = /^UC[\w-]{22}$/;
 let handleResolutions = {};
 const handleResolutionRequested = new Set();
 
-chrome.storage.local.get(["youtubeAiState", "blockedVideos", "blockedChannels", "channelHandleResolutions"], (res) => {
+chrome.storage.local.get(["youtubeAiState", "blockedVideos", "blockedChannels", "channelIdsByHandle", "allowedVideos", "allowedChannels"], (res) => {
   isYoutubeAiBlockerEnabled = res.youtubeAiState !== "disabled";
   cachedBlockedVideos = res.blockedVideos || {};
   cachedBlockedChannels = res.blockedChannels || {};
-  handleResolutions = res.channelHandleResolutions || {};
+  handleResolutions = res.channelIdsByHandle || {};
+  cachedAllowedVideos = res.allowedVideos || {};
+  cachedAllowedChannels = res.allowedChannels || {};
   filterFeeds();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local") {
+    // update these first, the re-scans below use them
+    if (changes.channelIdsByHandle) handleResolutions = changes.channelIdsByHandle.newValue || {};
+    if (changes.allowedVideos) cachedAllowedVideos = changes.allowedVideos.newValue || {};
+    if (changes.allowedChannels) cachedAllowedChannels = changes.allowedChannels.newValue || {};
+
     if (changes.youtubeAiState) {
       isYoutubeAiBlockerEnabled = changes.youtubeAiState.newValue !== "disabled";
       log("[Block AI] Toggle state changed:", isYoutubeAiBlockerEnabled);
@@ -49,8 +60,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       filterFeeds();
       trySkipIfCurrentShortIsBlocked();
     }
-    if (changes.channelHandleResolutions) {
-      handleResolutions = changes.channelHandleResolutions.newValue || {};
+    if (changes.channelIdsByHandle) {
       // A handle we couldn't place before might now map to a channel we already know is
       // blocked (or need to re-query) - re-scan so those cards get picked up.
       filterFeeds();
@@ -67,7 +77,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     videoIdToChannel[videoId] ||
     null;
 
-  sendResponse(match ? { channelKey: match.channelKey, channelName: match.channelName || null } : { channelKey: null });
+  // give back the UC... id if we know it by now
+  sendResponse(match
+    ? { channelKey: resolveCanonicalChannelKey(match.channelKey), channelName: match.channelName || null }
+    : { channelKey: null });
 });
 
 function channelIsBlocking(entry) {
@@ -96,8 +109,14 @@ function isManualSource(source) {
 // same as the helper in background.js
 function canonicalizeChannelKey(raw) {
   if (!raw) return null;
-  const cleaned = raw.replace(/^@/, "");
+  let cleaned = raw.replace(/^@/, "");
   if (/^UC[\w-]{22}$/.test(cleaned)) return cleaned;
+  // non-Latin handles come percent-encoded, decode so they don't get encoded twice
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch (e) {
+    // leave it
+  }
   return cleaned.toLowerCase();
 }
 
@@ -108,8 +127,8 @@ function resolveCanonicalChannelKey(rawKey) {
   if (!rawKey) return rawKey;
   if (UC_ID_RE.test(rawKey)) return rawKey;
 
-  const resolved = handleResolutions[rawKey];
-  if (resolved) return resolved;
+  const resolved = Object.hasOwn(handleResolutions, rawKey) ? handleResolutions[rawKey] : null;
+  if (typeof resolved === "string") return resolved;
 
   if (!handleResolutionRequested.has(rawKey)) {
     handleResolutionRequested.add(rawKey);
@@ -126,24 +145,51 @@ function resolveCanonicalChannelKey(rawKey) {
   return rawKey; // fallback until resolved
 }
 
+// same thing but waits for the answer, for when the key gets stored or sent to the backend.
+// falls back to the handle
+function resolveCanonicalChannelKeyAsync(rawKey) {
+  return new Promise((resolve) => {
+    if (!rawKey) return resolve(null);
+
+    const known = resolveCanonicalChannelKeyIfKnown(rawKey);
+    if (known) return resolve(known);
+
+    chrome.runtime.sendMessage({ type: "BLOCKAI_RESOLVE_CHANNEL_HANDLE", handle: rawKey }, (response) => {
+      if (chrome.runtime.lastError || !response?.channelId) return resolve(rawKey);
+      handleResolutions[rawKey] = response.channelId;
+      resolve(response.channelId);
+    });
+  });
+}
+
+function resolveCanonicalChannelKeyIfKnown(rawKey) {
+  if (UC_ID_RE.test(rawKey)) return rawKey;
+  const resolved = Object.hasOwn(handleResolutions, rawKey) ? handleResolutions[rawKey] : null;
+  return typeof resolved === "string" ? resolved : null;
+}
+
 window.addEventListener('message', (event) => {
   if (event.source !== window || !event.data || event.data.type !== 'BLOCK_AI_PAGE_CONTEXT') return;
 
   const { videoId, channelId, channelName } = event.data.detail || {};
-  if (!videoId || !channelId) return;
+  if (!videoId) return;
 
-  currentWatchPageContext = {
-    videoId,
-    channelKey: resolveCanonicalChannelKey(canonicalizeChannelKey(channelId)),
-    channelName: channelName || null
-  };
+  let channelKey = null;
+  if (channelId) {
+    channelKey = resolveCanonicalChannelKey(canonicalizeChannelKey(channelId));
+    currentWatchPageContext = { videoId, channelKey, channelName: channelName || null };
+  }
+
+  // shorts player has no feed cards so this is where its videos get a community check
+  if (isYoutubeAiBlockerEnabled) {
+    queueVerdictCheck("post", videoId);
+    if (channelKey) queueVerdictCheck("creator", channelKey);
+  }
+  trySkipIfCurrentShortIsBlocked();
 });
 
 window.addEventListener('message', (event) => {
-  if (event.source !== window || !event.data || event.data.type !== 'BLOCK_AI_INSPECTION_RESULT') {
-    if(event.source !== window) log("event source != window was cause");
-    return;
-  };
+  if (event.source !== window || !event.data || event.data.type !== 'BLOCK_AI_INSPECTION_RESULT') return;
   if (!isYoutubeAiBlockerEnabled) return;
 
   const data = event.data.detail;
@@ -170,27 +216,7 @@ window.addEventListener('message', (event) => {
         flaggedAt: existing.flaggedAt || Date.now()
       };
 
-      const channelKey = resolveCanonicalChannelKey(canonicalizeChannelKey(data.channelId));
-      let channelNewlyBadged = false;
-      if (channelKey) {
-        const existingChannel = cachedBlockedChannels[channelKey] || {};
-        const channelSource = existingChannel.source === "user_report"
-          ? "badge_and_reported"
-          : (existingChannel.source || "badge");
-        channelNewlyBadged = channelSource === "badge" && existingChannel.source !== "badge";
-
-        cachedBlockedChannels[channelKey] = {
-          ...existingChannel,
-          name: data.channelName || existingChannel.name || null,
-          source: channelSource,
-          flaggedAt: existingChannel.flaggedAt || Date.now()
-        };
-      }
-
-      chrome.storage.local.set({
-        blockedVideos: cachedBlockedVideos,
-        blockedChannels: cachedBlockedChannels
-      }, () => {
+      chrome.storage.local.set({ blockedVideos: cachedBlockedVideos }, () => {
         log(`[Block AI] Successfully cached and persisted ${data.isShort ? 'Short' : 'Video'}:`, data.videoId);
         filterFeeds();
       });
@@ -212,21 +238,40 @@ window.addEventListener('message', (event) => {
       }
 
       // badge detections also flag the creator, oof. their loss.
-      // meant to only fire once per channel (channelNewlyBadged)
-      if (channelKey && channelNewlyBadged) {
-        chrome.storage.local.get(["reportedChannels"], (res) => {
-          const reportedChannels = res.reportedChannels || {};
-          reportedChannels[channelKey] = true;
-          chrome.storage.local.set({ reportedChannels });
-        });
-        chrome.runtime.sendMessage({
-          type: "BLOCKAI_SUBMIT_FLAG",
-          targetType: "creator",
-          platform: "youtube",
-          nativeId: channelKey,
-          evidenceText: `Auto-detected via on-page AI content label on video: "${data.aiLabelText}"`,
-        });
-      }
+      // resolve the @handle first so it's stored under the UC... id
+      resolveCanonicalChannelKeyAsync(canonicalizeChannelKey(data.channelId)).then((channelKey) => {
+        if (!channelKey) return;
+
+        const existingChannel = cachedBlockedChannels[channelKey] || {};
+        const channelSource = existingChannel.source === "user_report"
+          ? "badge_and_reported"
+          : (existingChannel.source || "badge");
+        // meant to only fire once per channel
+        const channelNewlyBadged = channelSource === "badge" && existingChannel.source !== "badge";
+
+        cachedBlockedChannels[channelKey] = {
+          ...existingChannel,
+          name: data.channelName || existingChannel.name || null,
+          source: channelSource,
+          flaggedAt: existingChannel.flaggedAt || Date.now()
+        };
+        chrome.storage.local.set({ blockedChannels: cachedBlockedChannels }, filterFeeds);
+
+        if (channelNewlyBadged) {
+          chrome.storage.local.get(["reportedChannels"], (res) => {
+            const reportedChannels = res.reportedChannels || {};
+            reportedChannels[channelKey] = true;
+            chrome.storage.local.set({ reportedChannels });
+          });
+          chrome.runtime.sendMessage({
+            type: "BLOCKAI_SUBMIT_FLAG",
+            targetType: "creator",
+            platform: "youtube",
+            nativeId: channelKey,
+            evidenceText: `Auto-detected via on-page AI content label on video: "${data.aiLabelText}"`,
+          });
+        }
+      });
     } else {
       log('[Block AI] Already logged in cache with full badge metadata.');
     }
@@ -259,7 +304,7 @@ function trySkipIfCurrentShortIsBlocked() {
     (currentWatchPageContext?.videoId === currentId && currentWatchPageContext.channelKey) ||
     videoIdToChannel[currentId]?.channelKey ||
     null;
-  const channelEntry = cachedBlockedChannels[channelKey];
+  const channelEntry = channelKey ? cachedBlockedChannels[resolveCanonicalChannelKey(channelKey)] : null;
   const channelShouldSkip = channelIsBlocking(channelEntry) && (isManualSource(channelEntry?.source) || isYoutubeAiBlockerEnabled);
 
   if (videoShouldSkip || channelShouldSkip) {
@@ -270,56 +315,93 @@ function trySkipIfCurrentShortIsBlocked() {
 
 const queriedIds = { post: new Set(), creator: new Set() };
 const verdictQueue = [];
-let inFlightVerdictChecks = 0;
-const MAX_CONCURRENT_VERDICT_CHECKS = 4;
+// verdicts get asked for in batches, one request per page instead of one per card
+const VERDICT_BATCH_SIZE = 25; // backend max is 30
+const VERDICT_BATCH_DELAY_MS = 150; // gives a page's cards time to pile up
+let verdictBatchTimer = null;
+let verdictBatchInFlight = false;
+// community blocks get re-checked once a day so cleared verdicts stop blocking
+const COMMUNITY_RECHECK_MS = 24 * 60 * 60 * 1000;
+
+function isUserAllowed(kind, nativeId) {
+  return Object.hasOwn(kind === "post" ? cachedAllowedVideos : cachedAllowedChannels, nativeId);
+}
+
+function communityBlockNeedsRecheck(entry) {
+  return entry?.source === "community" &&
+    Date.now() - (entry.checkedAt || entry.flaggedAt || 0) > COMMUNITY_RECHECK_MS;
+}
 
 function queueVerdictCheck(kind, nativeId) {
   if (!nativeId) return;
-  if (kind === "post" && cachedBlockedVideos[nativeId]) return;
-  if (kind === "creator" && channelIsBlocking(cachedBlockedChannels[nativeId])) return;
+  const entry = kind === "post" ? cachedBlockedVideos[nativeId] : cachedBlockedChannels[nativeId];
+
+  if (!communityBlockNeedsRecheck(entry)) {
+    if (kind === "post" && entry) return;
+    if (kind === "creator" && channelIsBlocking(entry)) return;
+    // user hit Undo on this one so the community doesn't get to re-hide it (an AI label still does)
+    if (isUserAllowed(kind, nativeId)) return;
+  }
   if (queriedIds[kind].has(nativeId)) return;
 
   queriedIds[kind].add(nativeId);
   verdictQueue.push({ kind, nativeId });
-  pumpVerdictQueue();
+  scheduleVerdictBatch();
 }
 
-function pumpVerdictQueue() {
-  while (inFlightVerdictChecks < MAX_CONCURRENT_VERDICT_CHECKS && verdictQueue.length > 0) {
-    const { kind, nativeId } = verdictQueue.shift();
-    inFlightVerdictChecks++;
-    const targetType = kind === "creator" ? "creator" : "post";
+function applyVerdict(kind, nativeId, verdict) {
+  if (!verdict) return; // backend unreachable, keep what we have
 
-    chrome.runtime.sendMessage(
-      { type: "BLOCKAI_CHECK_VERDICT", targetType, platform: "youtube", nativeId },
-      (response) => {
-        inFlightVerdictChecks--;
+  const isPost = kind === "post";
+  const blockedMap = isPost ? cachedBlockedVideos : cachedBlockedChannels;
+  const storageKey = isPost ? "blockedVideos" : "blockedChannels";
+  const existing = blockedMap[nativeId];
 
-        const verdict = response?.verdict;
-        if (verdict?.status === "published") {
-          if (kind === "post") {
-            log("[Block AI] Community verdict published for video:", nativeId, verdict);
-            cachedBlockedVideos[nativeId] = {
-              ...(cachedBlockedVideos[nativeId] || {}),
-              source: "community",
-              flaggedAt: cachedBlockedVideos[nativeId]?.flaggedAt || Date.now(),
-            };
-            chrome.storage.local.set({ blockedVideos: cachedBlockedVideos }, filterFeeds);
-          } else {
-            log("[Block AI] Community verdict published for creator:", nativeId, verdict);
-            cachedBlockedChannels[nativeId] = {
-              ...(cachedBlockedChannels[nativeId] || {}),
-              source: "community",
-              flaggedAt: cachedBlockedChannels[nativeId]?.flaggedAt || Date.now(),
-            };
-            chrome.storage.local.set({ blockedChannels: cachedBlockedChannels }, filterFeeds);
-          }
-        }
+  if (verdict.status === "published") {
+    if (existing && existing.source !== "community") return; // blocked locally in the meantime, leave it
+    if (!existing && isUserAllowed(kind, nativeId)) return;
 
-        pumpVerdictQueue();
-      }
-    );
+    log(`[Block AI] Community verdict published for ${isPost ? "video" : "creator"}:`, nativeId, verdict);
+    blockedMap[nativeId] = {
+      ...(existing || {}),
+      source: "community",
+      flaggedAt: existing?.flaggedAt || Date.now(),
+      checkedAt: Date.now(),
+    };
+    chrome.storage.local.set({ [storageKey]: blockedMap }, filterFeeds);
+    return;
   }
+
+  // cleared or below_quorum: lift the block, the storage listener un-hides the cards
+  if (existing?.source === "community") {
+    log(`[Block AI] Community verdict withdrawn for ${isPost ? "video" : "creator"}:`, nativeId, verdict);
+    delete blockedMap[nativeId];
+    chrome.storage.local.set({ [storageKey]: blockedMap });
+  }
+}
+
+function scheduleVerdictBatch() {
+  if (verdictBatchTimer || verdictBatchInFlight || verdictQueue.length === 0) return;
+  verdictBatchTimer = setTimeout(sendVerdictBatch, VERDICT_BATCH_DELAY_MS);
+}
+
+function sendVerdictBatch() {
+  verdictBatchTimer = null;
+  const batch = verdictQueue.splice(0, VERDICT_BATCH_SIZE);
+  if (batch.length === 0) return;
+
+  verdictBatchInFlight = true;
+  const targets = batch.map(({ kind, nativeId }) => ({ targetType: kind === "creator" ? "creator" : "post", nativeId }));
+
+  chrome.runtime.sendMessage({ type: "BLOCKAI_CHECK_VERDICTS", platform: "youtube", targets }, (response) => {
+    verdictBatchInFlight = false;
+    if (!chrome.runtime.lastError) {
+      // one verdict per target in order, null if the backend couldn't be reached
+      const verdicts = Array.isArray(response?.verdicts) ? response.verdicts : [];
+      batch.forEach(({ kind, nativeId }, i) => applyVerdict(kind, nativeId, verdicts[i]));
+    }
+    scheduleVerdictBatch();
+  });
 }
 
 function checkCurrentWatchPageVerdict() {
@@ -385,6 +467,11 @@ function unhideRemovedEntries(kind, oldMap, newMap) {
     return wasBlocking && !stillBlocking;
   });
   if (removedIds.length === 0) return;
+
+  // don't re-ask about these on this page, right after an Undo the answer
+  // could re-hide the card before the allowed list is saved
+  const alreadyQueried = queriedIds[kind === 'channel' ? 'creator' : 'post'];
+  removedIds.forEach((id) => alreadyQueried.add(id));
 
   const attr = kind === 'channel' ? 'blockAiChannelKey' : 'blockAiVideoId';
   document.querySelectorAll('[data-block-ai-checked="hidden"]').forEach(card => {
@@ -473,6 +560,8 @@ function filterFeeds() {
       if (channelBlocking && (channelManual || isYoutubeAiBlockerEnabled)) {
         hideElement(targetCard, { manual: channelManual, videoId, channelKey });
         log("[Block AI] Successfully hidden item from blocked channel:", channelKey);
+        // only re-asks if a community block is due for its daily re-check
+        if (isYoutubeAiBlockerEnabled) queueVerdictCheck("creator", channelKey);
         return;
       }
       if (isYoutubeAiBlockerEnabled) queueVerdictCheck("creator", channelKey);
@@ -486,6 +575,7 @@ function filterFeeds() {
     if (videoEntry && (videoManual || isYoutubeAiBlockerEnabled)) {
       hideElement(targetCard, { manual: videoManual, videoId, channelKey });
       log("[Block AI] Successfully hidden cached AI item:", videoId);
+      if (isYoutubeAiBlockerEnabled) queueVerdictCheck("post", videoId); // daily re-check of community blocks
     } else if (!videoEntry && isYoutubeAiBlockerEnabled) {
       queueVerdictCheck("post", videoId);
     }
